@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""
+TDS GA6 Q2 "The chart without a CSV" - extraction + publish + submit handler.
+
+How it works (reproducible agent instructions):
+  1. Open the chart page (/questionData) in headless Chromium.
+  2. Read exact values, in this order of trust:
+       a. data held by the chart library in the page (Chart.js, ECharts, Plotly,
+          Highcharts, Vega, D3-bound data), data-* attributes, SVG <title>s;
+       b. hover tooltips (hover every SVG mark, sweep canvases);
+       c. an LLM given the page text, captured data, tooltips, HTML and a screenshot.
+  3. Write report.json = {"assignment": ID, "values": {"D01": int, ...}} plus
+     README.md and extract.txt (this file), commit, push.
+  4. Submit the commit permalink github.com/USER/REPO/blob/SHA/report.json.
+     The grader replies with correct/total; if not perfect, try the next candidate.
+
+No secrets are in this file: they come from environment variables.
+"""
+import base64, json, logging, os, pathlib, re, subprocess, time
+from collections import Counter
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+
+import requests
+
+BASE = "https://exam.sanand.workers.dev"
+QID = "q-night-chart-server"
+HERE = pathlib.Path(__file__).resolve().parent
+log = logging.getLogger("ga6")
+
+CODE_RE = re.compile(r"^D\d{1,4}$")
+CODE_FIND = re.compile(r"\bD\d{1,4}\b")
+VALUE_KEYS = re.compile(r"revenue|value|amount|sales|total|^y$|usd|dollars", re.I)
+
+# ----------------------------------------------------------------- config ----
+def cfg(name, default=None):
+    return os.environ.get(name, default)
+
+def auth():
+    return {"email": cfg("GA_EMAIL"), "quizSign": cfg("GA_QUIZSIGN")}
+
+def redact(s):
+    """Remove the student's email and sign key from any text we log/send/publish."""
+    if not isinstance(s, str):
+        s = str(s)
+    for secret in (cfg("GA_EMAIL"), cfg("GA_QUIZSIGN")):
+        if secret:
+            for form in {secret, requests.utils.quote(secret, safe=""), requests.utils.quote(secret)}:
+                s = s.replace(form, "<redacted>")
+    return s
+
+# --------------------------------------------------------------- GA6 API -----
+def get_status():
+    r = requests.get(f"{BASE}/night-chart-status", params={**auth(), "questionId": QID},
+                     headers={"Cache-Control": "no-store"}, timeout=30)
+    if r.status_code in (401, 403):
+        raise PermissionError(f"GA6 rejected the sign-in (HTTP {r.status_code}). Refresh GA_QUIZSIGN.")
+    if not r.ok:
+        raise RuntimeError(f"Could not load chart status (HTTP {r.status_code}): {redact(r.text[:200])}")
+    return r.json()
+
+def chart_url():
+    return f"{BASE}/questionData?" + urlencode({**auth(), "questionId": QID})
+
+def submit(url):
+    r = requests.post(f"{BASE}/night-chart-submit", json={**auth(), "url": url}, timeout=180)
+    try:
+        j = r.json()
+    except ValueError:
+        j = {"error": r.text[:300]}
+    if not r.ok:
+        raise RuntimeError(redact(j.get("error") or f"HTTP {r.status_code}"))
+    return j
+
+# ----------------------------------------------------------- page capture ----
+PROBE_JS = r"""
+() => {
+  const out = {libs: {}};
+  const tryit = (name, f) => { try { const v = f(); if (v !== undefined && v !== null) out.libs[name] = v; }
+                               catch (e) { out.libs[name + '_error'] = String(e); } };
+  tryit('chartjs', () => window.Chart && Object.values(window.Chart.instances || {}).map(c => ({
+      type: c.config.type, labels: c.data.labels,
+      datasets: c.data.datasets.map(d => ({label: d.label, data: d.data}))})));
+  tryit('echarts', () => window.echarts && [...document.querySelectorAll('div')]
+      .map(d => window.echarts.getInstanceByDom(d)).filter(Boolean).map(i => { const o = i.getOption();
+        return {xAxis: o.xAxis, yAxis: o.yAxis, dataset: o.dataset,
+                series: (o.series || []).map(s => ({name: s.name, type: s.type, data: s.data, encode: s.encode}))}; }));
+  tryit('plotly', () => { const g = [...document.querySelectorAll('.js-plotly-plot')];
+      return g.length ? g.map(x => (x.data || []).map(t => ({name: t.name, x: t.x, y: t.y, text: t.text,
+                       customdata: t.customdata, hovertext: t.hovertext}))) : undefined; });
+  tryit('highcharts', () => window.Highcharts && window.Highcharts.charts.filter(Boolean).map(c =>
+      c.series.map(s => ({name: s.name, points: s.points.map(p => ({category: p.category, x: p.x, y: p.y,
+                                                                     name: p.name, options: p.options}))}))));
+  tryit('vega', () => { const v = window.VEGA_DEBUG && window.VEGA_DEBUG.view; if (!v) return;
+      const names = Object.keys((v._runtime && v._runtime.data) || {});
+      return Object.fromEntries(names.map(n => { try { return [n, v.data(n)]; } catch (e) { return [n, null]; } })); });
+  tryit('d3', () => { const d = [...document.querySelectorAll('svg *')].map(e => e.__data__)
+      .filter(x => x !== undefined && x !== null).slice(0, 5000); return d.length ? d : undefined; });
+  tryit('svgTitles', () => [...document.querySelectorAll('svg title')].map(t => t.textContent));
+  tryit('attrs', () => [...document.querySelectorAll('*')].map(e => {
+      const a = [...e.attributes].filter(x => x.name.startsWith('data-') || ['aria-label', 'title'].includes(x.name));
+      return a.length ? Object.fromEntries(a.map(x => [x.name, x.value])) : null; }).filter(Boolean).slice(0, 5000));
+  tryit('globals', () => { const f = document.createElement('iframe'); document.body.appendChild(f);
+      const std = new Set(Object.getOwnPropertyNames(f.contentWindow)); f.remove(); const g = {};
+      for (const k of Object.getOwnPropertyNames(window)) { if (std.has(k)) continue;
+        try { const v = window[k]; if (v && typeof v === 'object' && !(v instanceof Node)) g[k] = v;
+              else if (typeof v === 'string' || typeof v === 'number') g[k] = v; } catch (e) {} }
+      return g; });
+  const seen = new WeakSet();
+  return JSON.stringify(out, (k, v) => {
+    if (typeof v === 'function') return undefined;
+    if (v && typeof v === 'object') { if (v instanceof Node || v === window) return undefined;
+      if (seen.has(v)) return undefined; seen.add(v); }
+    return v; }).slice(0, 3000000);
+}
+"""
+
+def _visible_lines(page):
+    txt = page.evaluate("() => document.body.innerText")
+    return [l.strip() for l in txt.splitlines() if l.strip()]
+
+def hover_sweep(page, deadline_ts, limit=800):
+    """Hover over every SVG mark and sweep canvases; collect tooltip text that appears."""
+    tips = []
+    base = set(_visible_lines(page))
+    tip_js = ("() => [...document.querySelectorAll('[role=tooltip], .tooltip, [class*=tooltip], [class*=Tooltip]')]"
+              ".filter(e => e.offsetParent !== null).map(e => e.innerText).filter(Boolean)")
+
+    def grab():
+        new = [l for l in _visible_lines(page) if l not in base]
+        return list(dict.fromkeys(new + page.evaluate(tip_js)))
+
+    # Tooltips must not block the pointer from reaching the next mark.
+    page.add_style_tag(content="[role=tooltip],.tooltip,[class*=tooltip],[class*=Tooltip]"
+                               "{pointer-events:none !important}")
+    for h in page.query_selector_all("svg circle, svg rect, svg path, svg [data-value], svg .point, svg .bar")[:limit]:
+        if time.time() > deadline_ts:
+            break
+        try:
+            bb = h.bounding_box()
+            if not bb or (bb["width"] > 400 and bb["height"] > 300):
+                continue  # skip backgrounds
+            page.mouse.move(0, 0)
+            page.wait_for_timeout(20)
+            h.hover(timeout=1000, force=True)
+            page.wait_for_timeout(60)
+            t = grab()
+            if t:
+                tips.append(" | ".join(t))
+        except Exception:
+            pass
+    for c in page.query_selector_all("canvas")[:3]:
+        bb = c.bounding_box()
+        if not bb:
+            continue
+        for fy in (0.5, 0.75, 0.3, 0.9):
+            x = bb["x"] + 2
+            while x < bb["x"] + bb["width"] and time.time() < deadline_ts:
+                page.mouse.move(x, bb["y"] + bb["height"] * fy)
+                page.wait_for_timeout(25)
+                t = grab()
+                if t:
+                    tips.append(" | ".join(t))
+                x += 4
+    return list(dict.fromkeys(tips))
+
+def open_chart(pw, url):
+    browser = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+    page = browser.new_page(viewport={"width": 1600, "height": 1000})
+    network = []
+
+    def on_resp(resp):
+        try:
+            ct = resp.headers.get("content-type", "")
+            if any(k in ct for k in ("json", "javascript", "csv", "text/plain")) and len(network) < 60:
+                network.append({"url": redact(resp.url.split("?")[0]), "body": resp.text()[:300000]})
+        except Exception:
+            pass
+
+    page.on("response", on_resp)
+    page.goto(url, wait_until="networkidle", timeout=90000)
+    page.wait_for_timeout(2500)
+    return browser, page, network
+
+def capture_static(page, network, outdir):
+    cap = {
+        "text": page.inner_text("body"),
+        "html": page.content(),
+        "probe": json.loads(page.evaluate(PROBE_JS) or "{}"),
+        "network": network,
+        "tooltips": [],
+    }
+    page.screenshot(path=str(outdir / "chart.png"), full_page=True)
+    (outdir / "capture.json").write_text(redact(json.dumps(cap)))
+    return cap
+
+# ------------------------------------------------------ candidate building ----
+def num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = v.strip().replace(",", "").replace("$", "").replace("USD", "").strip()
+        if re.fullmatch(r"-?\d+(\.\d+)?", s):
+            return float(s)
+    return None
+
+def is_code(v):
+    return isinstance(v, str) and bool(CODE_RE.match(v.strip()))
+
+def pick_value(d):
+    nums = {k: num(v) for k, v in d.items() if num(v) is not None and not is_code(v)}
+    for k, v in nums.items():
+        if VALUE_KEYS.search(str(k)):
+            return v
+    return next(iter(nums.values())) if len(nums) == 1 else None
+
+def _lists(obj, depth, codes, numbers, path=""):
+    if depth < 0:
+        return
+    if isinstance(obj, list) and len(obj) >= 2:
+        if all(is_code(x) for x in obj):
+            codes.append(obj)
+        elif all(num(x) is not None for x in obj):
+            numbers.append((path, [num(x) for x in obj]))
+        elif all(isinstance(x, list) and len(x) == 2 and num(x[1]) is not None for x in obj):
+            numbers.append((path, [num(x[1]) for x in obj]))
+        elif all(isinstance(x, dict) for x in obj):
+            ys = [pick_value(x) for x in obj]
+            if all(y is not None for y in ys):
+                numbers.append((path, ys))
+    children = obj.values() if isinstance(obj, dict) else obj if isinstance(obj, list) else []
+    keys = obj.keys() if isinstance(obj, dict) else range(len(obj)) if isinstance(obj, list) else []
+    for k, v in zip(keys, children):
+        _lists(v, depth - 1, codes, numbers, f"{path}.{k}")
+
+def structured_candidates(obj):
+    """Return list of (label, {code: value}) from arbitrary JSON-like chart data."""
+    cands, pairs = [], []
+
+    def walk(o, depth=0):
+        if depth > 40:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if is_code(k) and num(v) is not None:
+                    pairs.append((k, num(v)))
+            code = next((v.strip() for v in o.values() if is_code(v)), None)
+            if code:
+                val = pick_value(o)
+                if val is not None:
+                    pairs.append((code, val))
+            codes, numbers = [], []
+            _lists(o, 4, codes, numbers)
+            for cl in codes:
+                for path, nl in numbers:
+                    if len(nl) == len(cl):
+                        cands.append((f"parallel{path}", dict(zip([c.strip() for c in cl], nl))))
+            for v in o.values():
+                walk(v, depth + 1)
+        elif isinstance(o, list):
+            if len(o) == 2 and is_code(o[0]) and num(o[1]) is not None:
+                pairs.append((o[0].strip(), num(o[1])))
+            for v in o:
+                walk(v, depth + 1)
+
+    walk(obj)
+    if pairs:
+        by = {}
+        for c, v in pairs:
+            by.setdefault(c, []).append(v)
+        cands.append(("records", {c: Counter(vs).most_common(1)[0][0] for c, vs in by.items()}))
+    return cands
+
+MONEY_AFTER_CODE = re.compile(r"\b(D\d{1,4})\b[^\n|]{0,60}?\$?\s?(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d{2,}(?:\.\d+)?)")
+
+def text_candidate(strings):
+    by = {}
+    for s in strings:
+        for m in MONEY_AFTER_CODE.finditer(s):
+            by.setdefault(m.group(1), []).append(num(m.group(2)))
+    return {c: Counter(vs).most_common(1)[0][0] for c, vs in by.items() if vs}
+
+def find_assignment(cap):
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if re.fullmatch(r"assignment(_?id)?", str(k), re.I) and isinstance(v, (str, int)):
+                    return str(v)
+                r = walk(v)
+                if r:
+                    return r
+        elif isinstance(o, list):
+            for v in o:
+                r = walk(v)
+                if r:
+                    return r
+        return None
+    found = walk(cap.get("probe")) or walk([n.get("body") for n in cap.get("network", [])])
+    if found:
+        return found
+    for src in (cap.get("text", ""), cap.get("html", "")):
+        m = re.search(r"(?i)assignment(?:\s*id)?\s*[:#=\-]?\s*[\"']?([A-Za-z0-9][A-Za-z0-9_\-]{3,})", src)
+        if m and m.group(1).lower() not in ("assignment", "the", "your"):
+            return m.group(1)
+    return None
+
+def expected_codes(cap):
+    blob = cap.get("text", "") + json.dumps(cap.get("probe", {})) + " ".join(cap.get("tooltips", []))
+    return set(CODE_FIND.findall(blob))
+
+def build_candidates(cap):
+    cands = list(structured_candidates(cap.get("probe", {})))
+    for n in cap.get("network", []):
+        try:
+            cands += [(f"network:{l}", c) for l, c in structured_candidates(json.loads(n["body"]))]
+        except Exception:
+            pass
+    strings = [cap.get("text", "")] + cap.get("tooltips", [])
+    probe = cap.get("probe", {}).get("libs", {})
+    strings += [str(t) for t in probe.get("svgTitles", []) or []]
+    strings += [json.dumps(a) for a in probe.get("attrs", []) or []]
+    tc = text_candidate(strings)
+    if tc:
+        cands.append(("text/tooltips", tc))
+    exp = expected_codes(cap)
+    out, seen = [], set()
+    for label, c in cands:
+        c = {k: int(round(v)) for k, v in c.items() if v is not None}
+        key = json.dumps(c, sort_keys=True)
+        if len(c) < 2 or key in seen:
+            continue
+        seen.add(key)
+        out.append((label, c))
+    out.sort(key=lambda lc: (len(exp & set(lc[1])) if exp else len(lc[1])), reverse=True)
+    return out[:8]
+
+# --------------------------------------------------------------------- LLM ----
+LLM_PROMPT = """You are extracting data from an interactive revenue chart captured from a web page.
+Return ONLY a JSON object: {"assignment": "<the assignment ID shown on the chart>",
+"values": {"<date code like D01>": <exact revenue as a whole-dollar integer>, ...}}
+Include EVERY date code on the chart. Values must be EXACT: prefer numbers found in the page's data,
+scripts, tooltips or attributes over visual estimates; decode any encoded/obfuscated data in the scripts.
+{feedback}
+=== PAGE TEXT ===
+{text}
+=== DATA FOUND IN PAGE (chart libraries, attributes, globals) ===
+{probe}
+=== TOOLTIPS SEEN ON HOVER ===
+{tips}
+=== NETWORK RESPONSES ===
+{network}
+=== HTML / SCRIPTS ===
+{html}
+"""
+
+def _parse_json(text):
+    text = text.strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0) if m else text)
+
+def llm_extract(cap, outdir, feedback=""):
+    prompt = LLM_PROMPT.format(
+        feedback=feedback,
+        text=cap.get("text", "")[:30000],
+        probe=json.dumps(cap.get("probe", {}))[:250000],
+        tips="\n".join(cap.get("tooltips", []))[:60000],
+        network="\n".join(f"{n['url']}\n{n['body'][:60000]}" for n in cap.get("network", []))[:150000],
+        html=cap.get("html", "")[:250000],
+    )
+    prompt = redact(prompt)
+    img_path = outdir / "chart.png"
+    img = base64.b64encode(img_path.read_bytes()).decode() if img_path.exists() else None
+    results = []
+    if cfg("GEMINI_API_KEY"):
+        try:
+            parts = [{"text": prompt}] + ([{"inline_data": {"mime_type": "image/png", "data": img}}] if img else [])
+            model = cfg("GEMINI_MODEL", "gemini-2.5-flash")
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": cfg("GEMINI_API_KEY")},
+                              json={"contents": [{"parts": parts}],
+                                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}},
+                              timeout=300)
+            r.raise_for_status()
+            txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+            results.append(("llm:gemini", _parse_json(txt)))
+        except Exception as e:
+            log.warning("Gemini extraction failed: %s", redact(e))
+    if cfg("ANTHROPIC_API_KEY"):
+        try:
+            content = ([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}]
+                       if img else []) + [{"type": "text", "text": prompt}]
+            r = requests.post("https://api.anthropic.com/v1/messages",
+                              headers={"x-api-key": cfg("ANTHROPIC_API_KEY"), "anthropic-version": "2023-06-01"},
+                              json={"model": cfg("ANTHROPIC_MODEL", "claude-sonnet-5-5"), "max_tokens": 8000,
+                                    "messages": [{"role": "user", "content": content}]},
+                              timeout=300)
+            r.raise_for_status()
+            txt = "".join(b.get("text", "") for b in r.json()["content"])
+            results.append(("llm:claude", _parse_json(txt)))
+        except Exception as e:
+            log.warning("Claude extraction failed: %s", redact(e))
+    return results
+
+# ----------------------------------------------------------------- GitHub ----
+def git(*args):
+    return subprocess.run(["git", "-C", cfg("REPO_DIR"), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+README = """# TDS GA6 - The chart without a CSV
+
+`report.json` holds exact revenue per date code, extracted automatically from the
+interactive chart by an unattended agent. `extract.txt` contains the full extraction
+script and the reproducible procedure.
+
+Last update: {when}
+"""
+
+def publish(report, label):
+    repo = pathlib.Path(cfg("REPO_DIR"))
+    files = {
+        "report.json": json.dumps(report, indent=2) + "\n",
+        "README.md": README.format(when=datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        "extract.txt": pathlib.Path(__file__).read_text(),
+    }
+    for name, content in files.items():
+        if redact(content) != content:
+            raise RuntimeError(f"Refusing to publish {name}: it contains the email or sign key")
+        (repo / name).write_text(content)
+    git("add", *files)
+    git("commit", "--allow-empty", "-m", f"report: {label}")
+    git("push", "--quiet", "origin", "HEAD")
+    sha = git("rev-parse", "HEAD")
+    return f"https://github.com/{cfg('GH_USER')}/{cfg('GH_REPO')}/blob/{sha}/report.json"
+
+# ------------------------------------------------------------ the handler ----
+def handle_window(status, notify, workdir):
+    """Called when a chart is open. Tries candidates until all values are correct."""
+    from playwright.sync_api import sync_playwright
+
+    deadline = status.get("deadline")
+    deadline_ts = (datetime.fromisoformat(str(deadline).replace("Z", "+00:00")).timestamp()
+                   if deadline else time.time() + 3600)
+    outdir = workdir / datetime.now().strftime("chart-%Y%m%d-%H%M%S")
+    outdir.mkdir(parents=True, exist_ok=True)
+    notify(f"GA6 Q2: chart is OPEN (deadline {deadline}). Working on it.")
+
+    tried, best = set(), {"correct": -1, "total": None, "url": None}
+
+    def left():
+        return deadline_ts - time.time()
+
+    def attempt(label, assignment, values):
+        if left() < 20 or not values:
+            return False
+        report = {"assignment": assignment, "values": {k: int(v) for k, v in sorted(values.items())}}
+        key = json.dumps(report, sort_keys=True)
+        if key in tried:
+            return False
+        tried.add(key)
+        url = publish(report, label)
+        res = None
+        for i in range(4):
+            try:
+                res = submit(url)
+                break
+            except Exception as e:
+                log.warning("Submit failed (%s): %s", label, e)
+                time.sleep(5)
+        if not res:
+            return False
+        log.info("Submitted %s -> %s", label, res)
+        if (res.get("correct") or 0) > best["correct"]:
+            best.update(correct=res.get("correct") or 0, total=res.get("total"), url=url, score=res.get("score"))
+        return bool(res.get("total")) and res.get("correct") == res.get("total")
+
+    done = False
+    with sync_playwright() as pw:
+        browser, page, network = open_chart(pw, chart_url())
+        try:
+            cap = capture_static(page, network, outdir)
+            assignment = find_assignment(cap)
+            log.info("Assignment ID: %s; codes seen: %d", assignment, len(expected_codes(cap)))
+            # Stage 1: data in the page
+            for label, values in build_candidates(cap):
+                if assignment and attempt(label, assignment, values):
+                    done = True
+                    break
+            # Stage 2: tooltips
+            if not done and left() > 60:
+                cap["tooltips"] = hover_sweep(page, time.time() + min(240, left() - 40))
+                (outdir / "tooltips.txt").write_text(redact("\n".join(cap["tooltips"])))
+                for label, values in build_candidates(cap):
+                    if assignment and attempt("tooltips+" + label, assignment, values):
+                        done = True
+                        break
+        finally:
+            browser.close()
+
+    # Stage 3: LLM (repeat while time remains)
+    rounds = 0
+    while not done and left() > 90 and rounds < 4:
+        rounds += 1
+        fb = ""
+        if best["total"]:
+            fb = (f"A previous attempt got {best['correct']} of {best['total']} values exactly right; "
+                  "re-check every value carefully against the exact data.")
+        for label, out in llm_extract(cap, outdir, fb):
+            vals = {k: num(v) for k, v in (out.get("values") or {}).items() if num(v) is not None}
+            if attempt(label, out.get("assignment") or assignment, vals):
+                done = True
+                break
+
+    msg = (f"GA6 Q2: {'FULL MARKS' if done else 'finished, not perfect'} - best {best['correct']}/{best['total']}"
+           f" exact, score {best.get('score')}. Run folder: {outdir.name}")
+    notify(msg)
+    return done
