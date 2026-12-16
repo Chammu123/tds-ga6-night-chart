@@ -338,8 +338,8 @@ def build_candidates(cap):
 
 # --------------------------------------------------------------------- LLM ----
 LLM_PROMPT = """You are extracting data from an interactive revenue chart captured from a web page.
-Return ONLY a JSON object: {"assignment": "<the assignment ID shown on the chart>",
-"values": {"<date code like D01>": <exact revenue as a whole-dollar integer>, ...}}
+Return ONLY a JSON object: {{"assignment": "<the assignment ID shown on the chart>",
+"values": {{"<date code like D01>": <exact revenue as a whole-dollar integer>, ...}}}}
 Include EVERY date code on the chart. Values must be EXACT: prefer numbers found in the page's data,
 scripts, tooltips or attributes over visual estimates; decode any encoded/obfuscated data in the scripts.
 {feedback}
@@ -373,34 +373,59 @@ def llm_extract(cap, outdir, feedback=""):
     img_path = outdir / "chart.png"
     img = base64.b64encode(img_path.read_bytes()).decode() if img_path.exists() else None
     results = []
-    if cfg("GEMINI_API_KEY"):
+
+    def openai_compat(base_url, key, model, text, extra=None):
+        content = [{"type": "text", "text": text}] + (
+            [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}}] if img else [])
+        body = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": content}], **(extra or {})}
+        r = requests.post(base_url.rstrip("/") + "/chat/completions",
+                          headers={"Authorization": f"Bearer {key}"}, json=body, timeout=60)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"] or ""
+
+    def aipipe():
+        # gpt-4.1 via aipipe is paid from your aipipe budget, so the prompt is capped
+        return openai_compat(cfg("AIPIPE_BASE_URL", "https://aipipe.org/openai/v1"), cfg("AIPIPE_API_KEY"),
+                             cfg("AIPIPE_MODEL", "gpt-4.1"),
+                             prompt[:int(cfg("AIPIPE_MAX_PROMPT_CHARS", "200000"))])
+
+    def gemini():
+        parts = [{"text": prompt}] + ([{"inline_data": {"mime_type": "image/png", "data": img}}] if img else [])
+        model = cfg("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                          headers={"x-goog-api-key": cfg("GEMINI_API_KEY")},
+                          json={"contents": [{"parts": parts}],
+                                "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}},
+                          timeout=int(cfg("GEMINI_TIMEOUT", "60")))
+        r.raise_for_status()
+        return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+
+    def groq():
+        # free tier is ~8k tokens/min, so only the start of the prompt is sent
+        return openai_compat("https://api.groq.com/openai/v1", cfg("GROQ_API_KEY"),
+                             cfg("GROQ_MODEL", "qwen/qwen3.8-27b"),
+                             prompt[:int(cfg("GROQ_MAX_PROMPT_CHARS", "20000"))],
+                             {"reasoning_format": "hidden"})
+
+    # Fallback chain: aipipe -> Gemini -> Groq.
+    # The next one runs only when the previous one failed or returned nothing usable.
+    chain = [("aipipe", "AIPIPE_API_KEY", aipipe), ("Gemini", "GEMINI_API_KEY", gemini),
+             ("Groq", "GROQ_API_KEY", groq)]
+    only = cfg("LLM_ONLY")  # testing aid: e.g. LLM_ONLY=groq runs just that step
+    for name, key_var, fn in chain:
+        if not cfg(key_var) or (only and only.lower() != name.lower()):
+            continue
         try:
-            parts = [{"text": prompt}] + ([{"inline_data": {"mime_type": "image/png", "data": img}}] if img else [])
-            model = cfg("GEMINI_MODEL", "gemini-2.5-flash")
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": cfg("GEMINI_API_KEY")},
-                              json={"contents": [{"parts": parts}],
-                                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}},
-                              timeout=300)
-            r.raise_for_status()
-            txt = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
-            results.append(("llm:gemini", _parse_json(txt)))
+            res = _parse_json(fn())
         except Exception as e:
-            log.warning("Gemini extraction failed: %s", redact(e))
-    if cfg("ANTHROPIC_API_KEY"):
-        try:
-            content = ([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}]
-                       if img else []) + [{"type": "text", "text": prompt}]
-            r = requests.post("https://api.anthropic.com/v1/messages",
-                              headers={"x-api-key": cfg("ANTHROPIC_API_KEY"), "anthropic-version": "2023-06-01"},
-                              json={"model": cfg("ANTHROPIC_MODEL", "claude-sonnet-5-5"), "max_tokens": 8000,
-                                    "messages": [{"role": "user", "content": content}]},
-                              timeout=300)
-            r.raise_for_status()
-            txt = "".join(b.get("text", "") for b in r.json()["content"])
-            results.append(("llm:claude", _parse_json(txt)))
-        except Exception as e:
-            log.warning("Claude extraction failed: %s", redact(e))
+            log.warning("%s extraction failed: %s", name, redact(e))
+            continue
+        if res:
+            log.info("chart values read by %s", name)
+            results.append((f"llm:{name.lower()}", res))
+            break
+        log.warning("%s returned nothing usable; trying the next model", name)
     return results
 
 # ----------------------------------------------------------------- GitHub ----
@@ -435,13 +460,21 @@ def publish(report, label):
     return f"https://github.com/{cfg('GH_USER')}/{cfg('GH_REPO')}/blob/{sha}/report.json"
 
 # ------------------------------------------------------------ the handler ----
+def parse_deadline(d):
+    if d is None or d == "":
+        return time.time() + 3600
+    if isinstance(d, (int, float)) or str(d).strip().isdigit():
+        v = float(d)
+        return v / 1000 if v > 1e11 else v
+    return datetime.fromisoformat(str(d).replace("Z", "+00:00")).timestamp()
+
+
 def handle_window(status, notify, workdir):
     """Called when a chart is open. Tries candidates until all values are correct."""
     from playwright.sync_api import sync_playwright
 
     deadline = status.get("deadline")
-    deadline_ts = (datetime.fromisoformat(str(deadline).replace("Z", "+00:00")).timestamp()
-                   if deadline else time.time() + 3600)
+    deadline_ts = parse_deadline(deadline)
     outdir = workdir / datetime.now().strftime("chart-%Y%m%d-%H%M%S")
     outdir.mkdir(parents=True, exist_ok=True)
     notify(f"GA6 Q2: chart is OPEN (deadline {deadline}). Working on it.")
@@ -511,6 +544,14 @@ def handle_window(status, notify, workdir):
             if attempt(label, out.get("assignment") or assignment, vals):
                 done = True
                 break
+
+    # After submitting: open the GA6 page, reload latest save, paste Q2 link, Check, Check all, Save
+    if best.get("url") and (cfg("GA6_PAGE_SAVE", "1") or "1") == "1":
+        try:
+            import ga6_save
+            log.info("GA6 page save: %s", ga6_save.save_q2(best["url"]))
+        except Exception as e:
+            log.warning("GA6 page save failed: %s", e)
 
     msg = (f"GA6 Q2: {'FULL MARKS' if done else 'finished, not perfect'} - best {best['correct']}/{best['total']}"
            f" exact, score {best.get('score')}. Run folder: {outdir.name}")
